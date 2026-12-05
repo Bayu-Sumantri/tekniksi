@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { usePathname } from "next/navigation";
 import { alertError, alertSuccess, alertWarning, confirmAction, showLoading, closeAlert } from "@/lib/alerts";
 import Link from "next/link";
@@ -136,6 +136,8 @@ export default function Workspace({ user }: { user: User }) {
   ): Promise<T> {
     const r = await fetch(url, {
       method,
+      // Endpoint data inventaris harus selalu membaca kondisi terbaru dari server.
+      cache: "no-store",
       headers: body ? { "Content-Type": "application/json" } : undefined,
       body: body ? JSON.stringify(body) : undefined,
     });
@@ -161,7 +163,10 @@ export default function Workspace({ user }: { user: User }) {
 
     return data as T;
   }
+  // Nomor request mencegah respons refresh lama menimpa data yang lebih baru.
+  const refreshRequest = useRef(0);
   const refresh = useCallback(async () => {
+    const requestId = ++refreshRequest.current;
     try {
       const [d, a] = await Promise.all([
         api<{ items: Item[]; history: Hist[] }>("/api/data"),
@@ -169,14 +174,21 @@ export default function Workspace({ user }: { user: User }) {
           ? api<{ users: User[] }>("/api/users")
           : Promise.resolve(null),
       ]);
+      if (requestId !== refreshRequest.current) return;
       setItems(d.items);
       setHist(d.history);
       if (a) setUsers(a.users);
-    } finally { setInitialLoading(false); }
+    } finally {
+      if (requestId === refreshRequest.current) setInitialLoading(false);
+    }
   }, [user.role]);
+  // Workspace tetap terpasang saat pindah menu. Karena itu data harus dimuat
+  // ulang setiap pathname berubah, bukan hanya saat komponen pertama kali mount.
   useEffect(() => {
-    refresh().catch((e) => { void alertError("Gagal memuat data", e instanceof Error ? e.message : "Silakan muat ulang halaman."); });
-  }, [refresh]);
+    refresh().catch((e) => {
+      void alertError("Gagal memuat data", e instanceof Error ? e.message : "Silakan muat ulang halaman.");
+    });
+  }, [refresh, path]);
   const filtered = useMemo(
     () =>
       items.filter((x) =>
@@ -270,9 +282,24 @@ export default function Workspace({ user }: { user: User }) {
     setBusy(true);
     showLoading("Menyimpan perubahan...");
     try {
-      await fn();
-      // Mutasi sudah dikonfirmasi server; jangan tahan notifikasi oleh pengambilan
-      // ulang seluruh inventaris dan histori. Sinkronisasi berjalan di belakang.
+      const result = await fn();
+      // Untuk barang baru, tampilkan objek yang dikembalikan server segera,
+      // tanpa menunggu GET seluruh inventaris selesai.
+      if (result && typeof result === "object") {
+        const payload = result as { item?: Item; items?: Item[] };
+        const createdItems = [
+          ...(payload.item ? [payload.item] : []),
+          ...(Array.isArray(payload.items) ? payload.items : []),
+        ];
+        if (createdItems.length) {
+          setItems((current) => {
+            const byId = new Map(current.map((item) => [item.id, item]));
+            for (const item of createdItems) byId.set(item.id, item);
+            return Array.from(byId.values()).sort((a, b) => a.name.localeCompare(b.name, "id"));
+          });
+        }
+      }
+      // Tetap sinkronkan histori dan stok dari database setelah mutasi.
       closeAlert();
       void alertSuccess("Berhasil", successMessage);
       void refresh().catch((error) => {
@@ -553,13 +580,11 @@ export default function Workspace({ user }: { user: User }) {
                       disabled={busy}
                       className="btn btn-primary"
                       onClick={() =>
-                        act(async () => {
-                          await api("/api/items", "POST", {
-                            name: form.name,
-                            category: form.category,
-                            stock: form.stock,
-                          });
-                        }, "Barang berhasil ditambahkan.")
+                        act(async () => api<{ item: Item }>("/api/items", "POST", {
+                          name: form.name,
+                          category: form.category,
+                          stock: form.stock,
+                        }), "Barang berhasil ditambahkan.")
                       }
                     >
                       <Plus size={16} /> Tambah Barang
@@ -927,9 +952,10 @@ onClick={async () => {
                         }
                         if (await confirmAction("Proses input massal?", `${payload.length} barang akan ditambahkan. ${user.role === "admin" ? "Kode persetujuan akan digunakan dan tidak dapat dipakai ulang." : "Proses dilakukan langsung oleh Admin Besar."} Pastikan seluruh data sudah benar.`, "Ya, proses input")) {
                           await act(async () => {
-                            await api("/api/bulk-items", "POST", { items: payload, ...(user.role === "admin" ? { approvalCode } : {}) });
+                            const result = await api<{ items: Item[] }>("/api/bulk-items", "POST", { items: payload, ...(user.role === "admin" ? { approvalCode } : {}) });
                             setBulkRows([{ name: "", category: "", stock: "1" }]);
                             setApprovalCode("");
+                            return result;
                           }, `${payload.length} barang berhasil ditambahkan melalui input massal.`);
                         }
                       }}>Proses Input Massal</button>

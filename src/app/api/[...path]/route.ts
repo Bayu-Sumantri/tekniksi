@@ -201,7 +201,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ pat
             relatedId, createdBy: admin.username, userId: admin.id, imagePath: row.imagePath,
           });
         }
-        return { count: created.length, relatedId };
+        return { count: created.length, relatedId, items: created.map(({ id, name, category, stock, imagePath }) => ({ id, name, category, stock, imagePath })) };
       }, { isolationLevel: 'Serializable' });
       return json({ ok: true, ...result }, 201);
     }
