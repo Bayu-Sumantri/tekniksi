@@ -129,25 +129,49 @@ export default function Workspace({ user }: { user: User }) {
       previous.filter((_, i) => i !== index),
     );
   }
-  async function api(url: string, method = "GET", body?: unknown) {
+  async function api<T extends Record<string, unknown> = Record<string, unknown>>(
+    url: string,
+    method = "GET",
+    body?: unknown,
+  ): Promise<T> {
     const r = await fetch(url, {
       method,
       headers: body ? { "Content-Type": "application/json" } : undefined,
       body: body ? JSON.stringify(body) : undefined,
     });
-    const d = await r.json();
-    if (!r.ok) throw Error(r.status === 401 ? "Sesi berakhir. Silakan login kembali." : r.status === 403 ? (d.error || "Akun tidak memiliki akses untuk tindakan ini.") : (d.error || "Permintaan gagal."));
-    return d;
+
+    const d: unknown = await r.json();
+    const data =
+      typeof d === "object" && d !== null
+        ? (d as Record<string, unknown>)
+        : {};
+
+    if (!r.ok) {
+      const message =
+        typeof data.error === "string" ? data.error : "Permintaan gagal.";
+
+      throw Error(
+        r.status === 401
+          ? "Sesi berakhir. Silakan login kembali."
+          : r.status === 403
+            ? message || "Akun tidak memiliki akses untuk tindakan ini."
+            : message,
+      );
+    }
+
+    return data as T;
   }
   const refresh = useCallback(async () => {
     try {
-      const d = await api("/api/data");
+      const [d, a] = await Promise.all([
+        api<{ items: Item[]; history: Hist[] }>("/api/data"),
+        isAdmin(user.role)
+          ? api<{ users: User[] }>("/api/users")
+          : Promise.resolve(null),
+      ]);
       setItems(d.items);
       setHist(d.history);
-      if (isAdmin(user.role)) {
-        const a = await api("/api/users");
-        setUsers(a.users);
-      }
+      if (a) setUsers(a.users);
     } finally { setInitialLoading(false); }
   }, [user.role]);
   useEffect(() => {
@@ -247,9 +271,13 @@ export default function Workspace({ user }: { user: User }) {
     showLoading("Menyimpan perubahan...");
     try {
       await fn();
-      await refresh();
+      // Mutasi sudah dikonfirmasi server; jangan tahan notifikasi oleh pengambilan
+      // ulang seluruh inventaris dan histori. Sinkronisasi berjalan di belakang.
       closeAlert();
-      await alertSuccess("Berhasil", successMessage);
+      void alertSuccess("Berhasil", successMessage);
+      void refresh().catch((error) => {
+        void alertWarning("Data belum tersinkron", error instanceof Error ? error.message : "Muat ulang halaman untuk mengambil data terbaru.");
+      });
       setForm({ name: "", category: "", stock: "0", itemId: "", quantity: "1", purpose: "", note: "", reason: "", username: "", password: "", role: "user", oldPassword: "", newPassword: "", confirmPassword: "" });
       setTransactionLines([{ itemId: "", quantity: "1" }]);
     } catch (e) {
@@ -803,7 +831,7 @@ onClick={async () => {
                           setBusy(true);
                           showLoading("Membuat kode persetujuan...");
                           try {
-                            const result = await api("/api/bulk-codes", "POST", {});
+                            const result = await api<{ code: string; expiresAt: string }>("/api/bulk-codes", "POST", {});
                             setGeneratedApprovalCode(result.code);
                             setApprovalCodeExpiresAt(result.expiresAt);
                             closeAlert();

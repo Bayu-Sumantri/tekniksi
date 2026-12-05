@@ -1,4 +1,3 @@
-import { prisma } from "./prisma";
 import { newId } from "./auth";
 import type { Prisma } from "@prisma/client";
 export async function history(

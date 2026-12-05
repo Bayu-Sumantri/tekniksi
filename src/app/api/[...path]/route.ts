@@ -57,14 +57,28 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ pat
     const user = await requireUser();
 
     if (key === 'data') {
-      const [items, all] = await Promise.all([
-        prisma.item.findMany({ orderBy: { name: 'asc' } }),
-        prisma.history.findMany({ orderBy: { createdAt: 'desc' } }),
+      const historyWhere = isAdmin(user.role)
+        ? {}
+        : { type: { in: ['out', 'withdraw'] } };
+      const [items, historyRows] = await Promise.all([
+        prisma.item.findMany({
+          orderBy: { name: 'asc' },
+          select: { id: true, name: true, category: true, stock: true, imagePath: true, createdAt: true, updatedAt: true },
+        }),
+        prisma.history.findMany({
+          where: historyWhere,
+          orderBy: { createdAt: 'desc' },
+          select: {
+            id: true, createdAt: true, type: true, itemId: true, itemName: true,
+            quantity: true, before: true, after: true, purpose: true, note: true,
+            relatedId: true, createdBy: true, imagePath: true, userId: true,
+          },
+        }),
       ]);
       return json({
         items,
         alerts: items.filter((item) => item.stock <= 5).map((item) => ({ type: 'low-stock', itemId: item.id, itemName: item.name, stock: item.stock, threshold: 5 })),
-        history: isAdmin(user.role) ? all : all.filter((entry) => ['out', 'withdraw'].includes(entry.type)),
+        history: historyRows,
         user,
       });
     }
@@ -198,13 +212,17 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ pat
       if (new Set(value.items.map((line) => line.itemId)).size !== value.items.length) return json({ error: 'Barang yang sama tidak boleh dua kali.' }, 400);
       const relatedId = newId('TRX');
       await prisma.$transaction(async (tx) => {
+        const ids = value.items.map((line) => line.itemId);
+        const storedItems = await tx.item.findMany({ where: { id: { in: ids } } });
+        const itemById = new Map(storedItems.map((item) => [item.id, item]));
         for (const line of value.items) {
-          const item = await tx.item.findUnique({ where: { id: line.itemId } });
+          const item = itemById.get(line.itemId);
           if (!item) throw new Error('Barang tidak ditemukan.');
           if (value.type === 'out' && line.quantity > item.stock) throw new Error(`Stok ${item.name} tidak mencukupi (tersedia ${item.stock}).`);
           const after = item.stock + (value.type === 'in' ? line.quantity : -line.quantity);
           await tx.item.update({ where: { id: item.id }, data: { stock: after } });
           await history(tx, { type: value.type, itemId: item.id, itemName: item.name, quantity: line.quantity, before: item.stock, after, purpose: value.purpose, note: value.note, relatedId, createdBy: user.username, userId: user.id, imagePath: item.imagePath });
+          item.stock = after;
         }
       }, { isolationLevel: 'Serializable' });
       return json({ ok: true, count: value.items.length }, 201);
@@ -215,15 +233,32 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ pat
       if (new Set(value.items.map((line) => line.itemId)).size !== value.items.length) return json({ error: 'Barang yang sama tidak boleh dua kali.' }, 400);
       const relatedId = newId('TRX');
       await prisma.$transaction(async (tx) => {
+        const ids = value.items.map((line) => line.itemId);
+        const [storedItems, groupedHistory] = await Promise.all([
+          tx.item.findMany({ where: { id: { in: ids } } }),
+          tx.history.groupBy({
+            by: ['itemId', 'type'],
+            where: { itemId: { in: ids }, type: { in: ['out', 'withdraw'] } },
+            _sum: { quantity: true },
+          }),
+        ]);
+        const itemById = new Map(storedItems.map((item) => [item.id, item]));
+        const availableById = new Map<string, number>();
+        for (const row of groupedHistory) {
+          if (!row.itemId) continue;
+          const delta = row._sum.quantity ?? 0;
+          availableById.set(row.itemId, (availableById.get(row.itemId) ?? 0) + (row.type === 'out' ? delta : -delta));
+        }
         for (const line of value.items) {
-          const item = await tx.item.findUnique({ where: { id: line.itemId } });
+          const item = itemById.get(line.itemId);
           if (!item) throw new Error('Barang tidak ditemukan.');
-          const records = await tx.history.findMany({ where: { itemId: item.id, type: { in: ['out', 'withdraw'] } } });
-          const available = records.reduce((sum, row) => sum + (row.type === 'out' ? row.quantity : -row.quantity), 0);
-          if (line.quantity > Math.max(0, available)) throw new Error(`Jumlah tarikan ${item.name} melebihi jumlah barang keluar yang belum ditarik (${Math.max(0, available)}).`);
+          const available = Math.max(0, availableById.get(item.id) ?? 0);
+          if (line.quantity > available) throw new Error(`Jumlah tarikan ${item.name} melebihi jumlah barang keluar yang belum ditarik (${available}).`);
           const after = item.stock + line.quantity;
           await tx.item.update({ where: { id: item.id }, data: { stock: after } });
           await history(tx, { type: 'withdraw', itemId: item.id, itemName: item.name, quantity: line.quantity, before: item.stock, after, purpose: 'Barang tarikan teknisi', note: value.reason, relatedId, createdBy: user.username, userId: user.id, imagePath: item.imagePath });
+          item.stock = after;
+          availableById.set(item.id, available - line.quantity);
         }
       }, { isolationLevel: 'Serializable' });
       return json({ ok: true, count: value.items.length }, 201);

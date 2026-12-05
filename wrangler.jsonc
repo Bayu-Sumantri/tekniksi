@@ -14,8 +14,12 @@
       "service": "tekniksi"
     }
   ],
-  // After creating Hyperdrive, add:
-  // "hyperdrive": [{ "binding": "HYPERDRIVE", "id": "YOUR_HYPERDRIVE_ID" }],
+  "hyperdrive": [
+    {
+      "binding": "HYPERDRIVE",
+      "id": "6bf81c74195b44ce885092ace4b31531"
+    }
+  ],
   "images": {
     "binding": "IMAGES"
   },

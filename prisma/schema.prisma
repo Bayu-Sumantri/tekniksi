@@ -53,6 +53,7 @@ model History {
   @@index([userId, createdAt])
   @@index([type, createdAt])
   @@index([relatedId])
+  @@index([itemId, type])
 }
 
 
